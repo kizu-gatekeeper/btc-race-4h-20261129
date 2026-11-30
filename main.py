@@ -9,23 +9,24 @@ Strategy, in plain terms
 ------------------------
 Two sleeves share the single long-only position:
 
-* Core dip-ride. When the close has fallen at least 25 bps over the last
-  3 bars, buy with all available cash. The idea is that sharp 3-minute
-  drops on this pool tend to bounce over the next hour, while the
-  take-profit ladder below banks the move in slices instead of betting
-  on one exit. The position is sold in fifths at +25, +50, +80 and
-  +120 bps over the average entry price; whatever is left exits on a
-  60 bps trailing stop. A hard stop at -40 bps and a 120-bar maximum
-  hold cap the damage when a dip keeps falling.
+* Core dip-ride. When the close has fallen at least 35 bps over the last
+  3 bars, buy with all available cash. Only sharp drops qualify: shallow
+  dips in a falling market keep falling, while a 35 bps 3-minute drop
+  tends to bounce over the next hour. The position is sold in quarters
+  at +40, +80 and +130 bps over the average entry price; whatever is
+  left exits on a 30 bps trailing stop. A hard stop at -40 bps and a
+  120-bar maximum hold cap the damage when a dip keeps falling.
 * Pullback rebuy. After a ladder sale, if the price falls 15 bps below
   that sale's price, buy the rung back (up to $250). Ranging up-trends
   therefore generate several round trips instead of one.
 * Small mean-reversion scalp. When flat and the close sits at least
   12 bps below the 10-bar EMA, buy $150 and sell it when the price
-  comes back to 10 bps above the EMA, or at -25 bps, or after 45 bars.
+  comes back to 10 bps above the EMA, or at -25 bps, or after 60 bars.
   This sleeve keeps the bot trading in quiet stretches, at small size.
-  A deep dip while scalping upgrades the trade to a core trade: the
-  remaining cash is added and the core exit rules take over.
+  Two rules keep it from ever stealing a core entry: a scalp is never
+  opened while the price is mid-dip (3-bar return below -20 bps), and
+  a deep dip while scalping upgrades the trade to a core trade first,
+  before any scalp exit is considered.
 
 Costs: a full-size round trip pays about 26 bps in fees, slippage and
 pool impact, so every exit above is sized to clear that with margin.
@@ -46,9 +47,9 @@ SYMBOL = "CBBTC"
 
 # --- tunables (basis points unless noted) ---------------------------------
 DIP_BARS = 3            # lookback for the core dip signal
-DIP_BPS = 25            # 3-bar fall that triggers a core buy
-TP_RUNGS_BPS = (25, 50, 80, 120)   # ladder: sell a fifth at each rung
-TRAIL_BPS = 60          # trailing stop once the whole ladder is sold
+DIP_BPS = 35            # 3-bar fall that triggers a core buy
+TP_RUNGS_BPS = (40, 80, 130)   # ladder: sell a quarter at each rung
+TRAIL_BPS = 30          # trailing stop once the whole ladder is sold
 STOP_BPS = 40           # hard stop, measured from the average entry
 MAX_HOLD_BARS = 120     # maximum bars a core trade is held
 REBUY_BPS = 15          # pullback below the last sale price that rebuys
@@ -56,8 +57,9 @@ REBUY_NOTIONAL = 250_000_000   # $250 in quote units
 SCALP_BELOW_EMA_BPS = 12       # scalp entry: this far below the EMA10
 SCALP_ABOVE_EMA_BPS = 10       # scalp exit: this far above the EMA10
 SCALP_STOP_BPS = 25
-SCALP_MAX_HOLD_BARS = 45
+SCALP_MAX_HOLD_BARS = 60
 SCALP_NOTIONAL = 150_000_000   # $150 in quote units
+SCALP_GUARD_BPS = 20   # never open a scalp while the 3-bar fall is this deep
 MIN_NOTIONAL = 100_000_000     # $100: the replay's minimum buy
 MAX_SLIPPAGE_BPS = 200         # 2%: generous, avoids chasing jumps
 EMA_SPAN = 10
@@ -111,17 +113,17 @@ class Bot:
         return {"side": "sell", "symbol": SYMBOL, "qty": holding.qty,
                 "max_slippage_bps": MAX_SLIPPAGE_BPS}
 
-    def sell_fifth(self, state):
-        """Sell one fifth of the position, or all of it if a fifth is dust."""
+    def sell_rung(self, state):
+        """Sell one ladder rung of the position, or all of it if a rung is dust."""
         holding = state.positions.get(SYMBOL)
         if holding is None or holding.qty == 0:
             return None
-        fifth = holding.qty // 5
-        if fifth <= 0:
+        rung = holding.qty // (len(TP_RUNGS_BPS) + 1)
+        if rung <= 0:
             return self.sell_all(state)
-        if state.value(SYMBOL, fifth) < MIN_NOTIONAL:
+        if state.value(SYMBOL, rung) < MIN_NOTIONAL:
             return self.sell_all(state)
-        return {"side": "sell", "symbol": SYMBOL, "qty": fifth,
+        return {"side": "sell", "symbol": SYMBOL, "qty": rung,
                 "max_slippage_bps": MAX_SLIPPAGE_BPS}
 
     # -- the decision ------------------------------------------------------
@@ -179,7 +181,7 @@ class Bot:
             if order is not None:
                 self.pending_mode = "core"
             return order
-        if _bps(int(self.ema - close), close) >= SCALP_BELOW_EMA_BPS:
+        if _bps(int(self.ema - close), close) >= SCALP_BELOW_EMA_BPS and ret3 > -SCALP_GUARD_BPS:
             order = self.buy(state, SCALP_NOTIONAL)
             if order is not None:
                 self.pending_mode = "scalp"
@@ -194,19 +196,21 @@ class Bot:
         ret3 = _bps(close - self.closes[-1 - DIP_BARS], self.closes[-1 - DIP_BARS])
 
         if self.mode == "scalp":
+            # A deep dip upgrades the scalp to a core trade first: the
+            # core signal outranks every scalp exit, so a scalp can
+            # never steal the entry (or be stopped out on) the dip.
+            if ret3 <= -DIP_BPS:
+                order = self.buy(state, state.cash)
+                if order is not None:
+                    self.pending_mode = "core"
+                    self.sold_rungs = 0
+                return order
             if _bps(close - int(self.ema), int(self.ema)) >= SCALP_ABOVE_EMA_BPS:
                 return self.sell_all(state)
             if gain <= -SCALP_STOP_BPS:
                 return self.sell_all(state)
             if self.hold >= SCALP_MAX_HOLD_BARS:
                 return self.sell_all(state)
-            if ret3 <= -DIP_BPS:
-                # A deep dip upgrades the scalp to a core trade.
-                order = self.buy(state, state.cash)
-                if order is not None:
-                    self.pending_mode = "core"
-                    self.sold_rungs = 0
-                return order
             return None
 
         # Core mode.
@@ -220,7 +224,7 @@ class Bot:
         if self.sold_rungs < len(TP_RUNGS_BPS) and gain >= TP_RUNGS_BPS[self.sold_rungs]:
             self.sold_rungs += 1
             self.last_sell_px = close
-            return self.sell_fifth(state)
+            return self.sell_rung(state)
         if (self.sold_rungs > 0 and self.last_sell_px > 0
                 and _bps(self.last_sell_px - close, self.last_sell_px) >= REBUY_BPS
                 and state.cash >= MIN_NOTIONAL):
